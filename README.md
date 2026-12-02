@@ -80,6 +80,12 @@ and English (follows the system language; switchable in the header):
 - **Test** – send a prompt or a tool-call test in any supported format.
 - **How it works** – what happens to a request, step by step.
 
+**Mini mode:** with the optional `pystray` and `Pillow` packages installed
+(`pip install pystray pillow`), minimizing the window hides it in the Windows
+notification area (under the "hidden icons" arrow). The dot shows the proxy
+state (green running, yellow starting, grey stopped); click it to restore the
+window, or right-click for *Open* / *Quit*.
+
 <details>
 <summary><b>More screenshots</b></summary>
 

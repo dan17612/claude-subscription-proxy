@@ -587,6 +587,20 @@ def restructure_message_with_tools(msg: dict) -> dict:
     return msg
 
 
+def _failure_detail(result_event: dict | None, stderr_text: str) -> str:
+    """Why the CLI failed. With `--output-format stream-json` the CLI reports
+    errors (expired login, quota, API errors) as an `is_error` result event on
+    stdout and usually leaves stderr empty, so prefer that text."""
+    if result_event and result_event.get("is_error"):
+        text = result_event.get("result")
+        if not isinstance(text, str) or not text.strip():
+            errors = result_event.get("errors")
+            text = "; ".join(map(str, errors)) if errors else ""
+        if text.strip():
+            return text.strip()
+    return stderr_text or "<empty>"
+
+
 async def _drain_stderr(proc: asyncio.subprocess.Process, sink: list[bytes]) -> None:
     """Drain stderr concurrently so the pipe never blocks. Captured for logging
     on non-zero exit. Keeps the last ~16 KiB only."""
@@ -628,6 +642,7 @@ async def run_claude_collect(argv: list[str], stdin_bytes: bytes) -> dict:
 
     final_assistant: dict | None = None
     result_event: dict | None = None
+    final_delta: dict = {}
     try:
         async for raw in proc.stdout:
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
@@ -644,6 +659,10 @@ async def run_claude_collect(argv: list[str], stdin_bytes: bytes) -> dict:
                 final_assistant = event.get("message")
             elif t == "result":
                 result_event = event
+            elif t == "stream_event":
+                inner = event.get("event") or {}
+                if inner.get("type") == "message_delta":
+                    final_delta = inner.get("delta") or {}
     finally:
         try:
             await asyncio.wait_for(proc.wait(), timeout=SUBPROCESS_TIMEOUT)
@@ -656,13 +675,14 @@ async def run_claude_collect(argv: list[str], stdin_bytes: bytes) -> dict:
     stderr_text = b"".join(stderr_buf).decode("utf-8", errors="replace").strip()
 
     if proc.returncode != 0:
-        LOG.error("claude exited %d in %.2fs stderr=%s",
-                  proc.returncode, duration, stderr_text[:1500] or "<empty>")
+        detail = _failure_detail(result_event, stderr_text)
+        LOG.error("claude exited %d in %.2fs: %s",
+                  proc.returncode, duration, detail[:1500])
         raise web.HTTPBadGateway(
             text=json.dumps({
                 "type": "error",
                 "error": {"type": "upstream_error",
-                          "message": f"claude exit {proc.returncode}: {stderr_text[:300] or '<empty>'}"}
+                          "message": f"claude exit {proc.returncode}: {detail[:500]}"}
             }),
             content_type="application/json",
         )
@@ -676,6 +696,16 @@ async def run_claude_collect(argv: list[str], stdin_bytes: bytes) -> dict:
                                        "message": f"no assistant message produced; stderr={stderr_text[:200] or '<empty>'}"}}),
             content_type="application/json",
         )
+
+    # The CLI emits the `assistant` event before the message's final
+    # message_delta, so its stop_reason is still null. Take the real one from
+    # that delta (or the result event).
+    if final_assistant.get("stop_reason") is None:
+        final_assistant["stop_reason"] = (final_delta.get("stop_reason")
+                                          or (result_event or {}).get("stop_reason")
+                                          or "end_turn")
+        if final_delta.get("stop_sequence") is not None:
+            final_assistant["stop_sequence"] = final_delta["stop_sequence"]
 
     LOG.info("non-stream OK in %.2fs (%d output tokens)",
              duration,
@@ -794,6 +824,7 @@ async def stream_claude_events(argv: list[str], stdin_bytes: bytes,
     proc.stdin.close()
 
     saw_message_stop = False
+    result_event: dict | None = None
     try:
         async for raw in proc.stdout:
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
@@ -804,6 +835,8 @@ async def stream_claude_events(argv: list[str], stdin_bytes: bytes,
             except json.JSONDecodeError:
                 continue
             _ingest_event(event)
+            if event.get("type") == "result":
+                result_event = event
             if event.get("type") != "stream_event":
                 continue
             inner = event.get("event")
@@ -824,9 +857,10 @@ async def stream_claude_events(argv: list[str], stdin_bytes: bytes,
     stderr_text = b"".join(stderr_buf).decode("utf-8", errors="replace").strip()
 
     if not saw_message_stop and proc.returncode != 0:
-        LOG.error("claude stream exited %d in %.2fs stderr=%s",
-                  proc.returncode, duration, stderr_text[:1500] or "<empty>")
-        await on_error(f"claude exit {proc.returncode}: {stderr_text[:300] or '<empty>'}")
+        detail = _failure_detail(result_event, stderr_text)
+        LOG.error("claude stream exited %d in %.2fs: %s",
+                  proc.returncode, duration, detail[:1500])
+        await on_error(f"claude exit {proc.returncode}: {detail[:500]}")
     elif not saw_message_stop:
         LOG.warning("stream completed without message_stop in %.2fs stderr=%s",
                     duration, stderr_text[:500] or "<empty>")

@@ -31,6 +31,12 @@ import urllib.request
 from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
+try:  # optional: minimize to the system tray ("mini mode")
+    import pystray
+    from PIL import Image, ImageDraw
+except ImportError:
+    pystray = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(HERE, "config.json")
 PROXY_SCRIPT = os.path.join(HERE, "proxy.py")
@@ -212,6 +218,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "dlg.start_failed": "Start fehlgeschlagen",
         "dlg.not_reachable_title": "Proxy nicht erreichbar",
         "dlg.not_reachable": "Starte zuerst den Proxy.",
+        "tray.open": "Öffnen",
+        "tray.quit": "Beenden",
         "dlg.quit_title": "Beenden",
         "dlg.quit": "Der Proxy wird beim Schließen beendet. Fortfahren?",
         "dlg.unsaved": "Es gibt nicht gespeicherte Einstellungen. Trotzdem schließen?",
@@ -394,6 +402,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "dlg.start_failed": "Start failed",
         "dlg.not_reachable_title": "Proxy not reachable",
         "dlg.not_reachable": "Start the proxy first.",
+        "tray.open": "Open",
+        "tray.quit": "Quit",
         "dlg.quit_title": "Quit",
         "dlg.quit": "The proxy will be stopped when you close this window. Continue?",
         "dlg.unsaved": "There are unsaved settings. Close anyway?",
@@ -770,6 +780,9 @@ class App(tk.Tk):
         self._build_ui()
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._tray = None
+        self._tray_shown = ""
+        self.bind("<Unmap>", self._on_unmap)
         self.after(self.POLL_MS, self.poll)
         if self.cfg.get("UI_AUTOSTART"):
             self.after(300, self.start_proxy)
@@ -1293,7 +1306,56 @@ class App(tk.Tk):
     def send_tool_test(self) -> None:
         self._run_test(t("test.tool_prompt"), with_tool=True)
 
+    # ---- tray (mini mode) ---------------------------------------------------
+
+    def _tray_color(self) -> str:
+        return ("#2ea043" if self.proxy.running and self.health_ok
+                else "#d29922" if self.proxy.running else "#999999")
+
+    def _tray_image(self):
+        color = self._tray_shown = self._tray_color()
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        ImageDraw.Draw(img).ellipse((6, 6, 58, 58), fill=color, outline="#ffffff", width=4)
+        return img
+
+    def _on_unmap(self, event) -> None:
+        # Minimizing hides the window in the notification area instead of the taskbar.
+        if event.widget is self and pystray is not None and self._tray is None \
+                and self.state() == "iconic":
+            self.after(0, self._enter_tray)
+
+    def _enter_tray(self) -> None:
+        if self._tray is not None:
+            return
+        menu = pystray.Menu(
+            pystray.MenuItem(t("tray.open"), lambda *_: self.after(0, self._leave_tray), default=True),
+            pystray.MenuItem(t("tray.quit"), lambda *_: self.after(0, self._quit_from_tray)))
+        self._tray = pystray.Icon("claude-subscription-proxy", self._tray_image(),
+                                  "Claude Subscription Proxy", menu)
+        self._tray.run_detached()
+        self.withdraw()
+
+    def _leave_tray(self) -> None:
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
+        self.deiconify()
+        self.state("normal")
+        self.lift()
+        self.focus_force()
+
+    def _quit_from_tray(self) -> None:
+        self._leave_tray()
+        self.on_close()
+
+    def _refresh_tray(self) -> None:
+        if self._tray is not None and self._tray_color() != self._tray_shown:
+            self._tray.icon = self._tray_image()
+
     def on_close(self) -> None:
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
         if self._is_dirty() and not messagebox.askyesno(t("dlg.quit_title"), t("dlg.unsaved")):
             return
         # The proxy's output is piped into this window, so it can't outlive it.
@@ -1493,6 +1555,7 @@ class App(tk.Tk):
             threading.Thread(target=self._fetch_state, daemon=True).start()
 
         self._update_status()
+        self._refresh_tray()
         self.after(self.POLL_MS, self.poll)
 
 
