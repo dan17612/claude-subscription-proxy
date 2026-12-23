@@ -475,7 +475,7 @@ HOWTO: dict[str, list[tuple[str, str]]] = {
               "Verlauf noch einmal mit."),
         ("b", "Mit Tools oder JSON-Modus wartet der Proxy die ganze Antwort ab und liefert sie dann "
               "am Stück aus."),
-        ("b", "Bilder und Dateien werden nicht übertragen; Embeddings gibt es nicht."),
+        ("b", "Bilder werden übertragen, PDFs nur im Anthropic-Format; Embeddings gibt es nicht."),
         ("b", "Alles zählt auf das Kontingent deines Abos (Tab „Quota“)."),
         ("h", "Selbst nachsehen"),
         ("p", "Im Tab „Anfragen“ eine Zeile doppelklicken. Du siehst dann genau, was die App geschickt "
@@ -511,7 +511,7 @@ HOWTO: dict[str, list[tuple[str, str]]] = {
               "conversation."),
         ("b", "With tools or JSON mode the proxy waits for the complete reply and delivers it in one "
               "piece."),
-        ("b", "Images and files are not passed on; there are no embeddings."),
+        ("b", "Images are passed on, PDFs only in the Anthropic format; there are no embeddings."),
         ("b", "Everything counts against your subscription's usage (\"Quota\" tab)."),
         ("h", "See for yourself"),
         ("p", "Double-click a row in the \"Requests\" tab. You'll see exactly what the app sent (①), "
