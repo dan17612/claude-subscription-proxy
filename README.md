@@ -80,6 +80,12 @@ and English (follows the system language; switchable in the header):
 - **Test** – send a prompt or a tool-call test in any supported format.
 - **How it works** – what happens to a request, step by step.
 
+**Mini mode:** with the optional `pystray` and `Pillow` packages installed
+(`pip install pystray pillow`), minimizing the window hides it in the Windows
+notification area (under the "hidden icons" arrow). The dot shows the proxy
+state (green running, yellow starting, grey stopped); click it to restore the
+window, or right-click for *Open* / *Quit*.
+
 <details>
 <summary><b>More screenshots</b></summary>
 
@@ -208,7 +214,9 @@ user whose `claude` CLI is logged in.
   `haiku`) and `claude-*` ids pass through (provider prefixes and OpenRouter-style
   dots are fixed), anything else (`gpt-4o`, `llama3:latest`, …) falls back to
   `PROXY_DEFAULT_MODEL`. Old dated API model ids may not resolve.
-- Image inputs are dropped (text only).
+- Images (PNG, JPEG, GIF, WebP) are passed on in every API format, PDFs as
+  Anthropic `document` blocks only. Other formats are replaced by a note in the
+  prompt. Requests may be up to 64 MiB.
 - Token counts come from the CLI and won't match API-side accounting exactly.
 - No authentication unless `PROXY_API_KEY` is set — without it, bind to
   loopback only. The key protects access, not the traffic: it is plain HTTP,

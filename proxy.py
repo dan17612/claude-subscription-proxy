@@ -29,6 +29,8 @@ Notes:
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import collections
 import contextlib
 import hashlib
@@ -89,6 +91,8 @@ AUTH_EXEMPT_LOCALHOST = _setting("PROXY_AUTH_EXEMPT_LOCALHOST", "false").lower()
     "1", "true", "yes", "on")
 CLAUDE_BIN = _setting("CLAUDE_BIN", "claude")
 DEFAULT_MODEL = _setting("PROXY_DEFAULT_MODEL", "sonnet")
+# aiohttp's default of 1 MiB would reject requests carrying images with HTTP 413.
+MAX_REQUEST_BYTES = 64 * 1024 * 1024
 SUBPROCESS_TIMEOUT = int(_setting("PROXY_SUBPROCESS_TIMEOUT", "1800"))
 LOG_LEVEL = _setting("PROXY_LOG_LEVEL", "INFO")
 
@@ -288,10 +292,69 @@ TOOL_BLOCK_RE = re.compile(
 _TOOL_WRAPPER_RE = re.compile(r"</?(?:function_calls|tool_calls)>")
 
 
-def _flatten_content(content: Any) -> str:
+def _sniff_media_type(data: str) -> str | None:
+    """Media type of base64 data by its magic bytes. Clients often mislabel
+    images (or, like Ollama, don't label them at all) and the API rejects a
+    mismatch. None = not a format Claude can read."""
+    try:
+        head = base64.b64decode(data[:32], validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head.startswith(b"%PDF-"):
+        return "application/pdf"
+    return None
+
+
+def _image_block(ref: Any) -> dict:
+    """Anthropic image block from what other APIs send: a data: URL, an http(s)
+    URL, bare base64 (Ollama) or OpenAI's {"url": ...} object. A block without
+    `source` stands for an image we can't pass on."""
+    if isinstance(ref, dict):
+        ref = ref.get("url")
+    if not isinstance(ref, str) or not ref:
+        return {"type": "image"}
+    if re.match(r"https?://", ref, re.IGNORECASE):
+        return {"type": "image", "source": {"type": "url", "url": ref}}
+    if ref[:5].lower() == "data:":
+        header, _, ref = ref.partition(",")
+        if not header.lower().endswith(";base64"):
+            return {"type": "image"}
+    return {"type": "image", "source": {"type": "base64", "data": ref}}
+
+
+def _clean_attachment(block: dict) -> dict | None:
+    """The image/document block to hand to the CLI, or None if unusable."""
+    source = block.get("source")
+    if not isinstance(source, dict):
+        return None
+    kind = block["type"]
+    if source.get("type") == "url" and source.get("url"):
+        return {"type": kind, "source": {"type": "url", "url": source["url"]}}
+    if source.get("type") == "base64" and isinstance(source.get("data"), str):
+        data = "".join(source["data"].split())
+        media_type = _sniff_media_type(data)
+        if media_type and (media_type == "application/pdf") == (kind == "document"):
+            return {"type": kind, "source": {"type": "base64", "media_type": media_type,
+                                             "data": data}}
+    return None
+
+
+def _flatten_content(content: Any, attachments: list[dict] | None = None) -> str:
     """Render an Anthropic content array (or string) as plain text. Prior
     tool_use blocks are serialized using the SAME tag we ask the model to emit,
-    so it sees one consistent format across history and instructions."""
+    so it sees one consistent format across history and instructions.
+
+    Images and PDFs are appended to `attachments` and leave a numbered marker
+    ("[attachment 1: image]") in the text; without a list (previews, token
+    estimates) only an unnumbered marker is left."""
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
@@ -313,14 +376,23 @@ def _flatten_content(content: Any) -> str:
         elif btype == "tool_result":
             inner = block.get("content")
             if isinstance(inner, list):
-                inner = "\n".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in inner)
+                inner = _flatten_content(inner, attachments)
             parts.append(
                 f'<proxy_tool_result for="{block.get("tool_use_id")}">\n'
                 f'{inner}\n'
                 f'</proxy_tool_result>'
             )
-        elif btype == "image":
-            parts.append("[image omitted]")
+        elif btype == "document" and (block.get("source") or {}).get("type") == "text":
+            parts.append(str(block["source"].get("data", "")))
+        elif btype in ("image", "document"):
+            clean = _clean_attachment(block)
+            if clean is None:
+                parts.append(f"[{btype} omitted: unsupported or unreadable format]")
+            elif attachments is None:
+                parts.append(f"[{btype}]")
+            else:
+                attachments.append(clean)
+                parts.append(f"[attachment {len(attachments)}: {btype}]")
         else:
             parts.append(json.dumps(block, ensure_ascii=False))
     return "\n".join(p for p in parts if p)
@@ -333,19 +405,30 @@ def messages_to_stream_json(messages: list[dict]) -> str:
     Important: claude --print stream-json input only consumes the FIRST event,
     everything after is ignored. So we collapse the whole conversation history
     into one user message: previous turns are rendered as a transcript, the
-    final user message is highlighted as the current request."""
+    final user message is highlighted as the current request. Images and PDFs
+    can't live inside that text, so they precede it as native blocks, each
+    labelled with the number its marker in the text carries."""
     if not messages:
         return ""
+    attachments: list[dict] = []
+    prompt = render_prompt(messages, attachments)
+    content: list[dict] = []
+    for i, block in enumerate(attachments, 1):
+        content.append({"type": "text", "text": f"Attachment {i}:"})
+        content.append(block)
+    content.append({"type": "text", "text": prompt})
     event = {
         "type": "user",
-        "message": {"role": "user",
-                    "content": [{"type": "text", "text": render_prompt(messages)}]},
+        "message": {"role": "user", "content": content},
     }
     return json.dumps(event, ensure_ascii=False) + "\n"
 
 
-def render_prompt(messages: list[dict]) -> str:
-    """The single prompt text the CLI receives for a whole conversation."""
+def render_prompt(messages: list[dict], attachments: list[dict] | None = None) -> str:
+    """The single prompt text the CLI receives for a whole conversation. Images
+    and PDFs are collected in `attachments`, see _flatten_content."""
+    if attachments is None:
+        attachments = []
 
     history: list[dict] = list(messages)
     final_user: dict | None = None
@@ -357,7 +440,7 @@ def render_prompt(messages: list[dict]) -> str:
         role = msg.get("role", "user")
         if role not in ("user", "assistant"):
             continue
-        text = _flatten_content(msg.get("content"))
+        text = _flatten_content(msg.get("content"), attachments)
         if not text.strip():
             continue
         prefix = "USER" if role == "user" else "ASSISTANT"
@@ -370,7 +453,7 @@ def render_prompt(messages: list[dict]) -> str:
         pieces.append("=== End previous conversation ===\n")
     if final_user is not None:
         pieces.append("=== Current user message ===")
-        pieces.append(_flatten_content(final_user.get("content")))
+        pieces.append(_flatten_content(final_user.get("content"), attachments))
         pieces.append("=== End current user message ===")
         pieces.append("")
         pieces.append("Reply to the current user message. Follow the system "
@@ -587,6 +670,20 @@ def restructure_message_with_tools(msg: dict) -> dict:
     return msg
 
 
+def _failure_detail(result_event: dict | None, stderr_text: str) -> str:
+    """Why the CLI failed. With `--output-format stream-json` the CLI reports
+    errors (expired login, quota, API errors) as an `is_error` result event on
+    stdout and usually leaves stderr empty, so prefer that text."""
+    if result_event and result_event.get("is_error"):
+        text = result_event.get("result")
+        if not isinstance(text, str) or not text.strip():
+            errors = result_event.get("errors")
+            text = "; ".join(map(str, errors)) if errors else ""
+        if text.strip():
+            return text.strip()
+    return stderr_text or "<empty>"
+
+
 async def _drain_stderr(proc: asyncio.subprocess.Process, sink: list[bytes]) -> None:
     """Drain stderr concurrently so the pipe never blocks. Captured for logging
     on non-zero exit. Keeps the last ~16 KiB only."""
@@ -628,6 +725,7 @@ async def run_claude_collect(argv: list[str], stdin_bytes: bytes) -> dict:
 
     final_assistant: dict | None = None
     result_event: dict | None = None
+    final_delta: dict = {}
     try:
         async for raw in proc.stdout:
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
@@ -644,6 +742,10 @@ async def run_claude_collect(argv: list[str], stdin_bytes: bytes) -> dict:
                 final_assistant = event.get("message")
             elif t == "result":
                 result_event = event
+            elif t == "stream_event":
+                inner = event.get("event") or {}
+                if inner.get("type") == "message_delta":
+                    final_delta = inner.get("delta") or {}
     finally:
         try:
             await asyncio.wait_for(proc.wait(), timeout=SUBPROCESS_TIMEOUT)
@@ -656,13 +758,14 @@ async def run_claude_collect(argv: list[str], stdin_bytes: bytes) -> dict:
     stderr_text = b"".join(stderr_buf).decode("utf-8", errors="replace").strip()
 
     if proc.returncode != 0:
-        LOG.error("claude exited %d in %.2fs stderr=%s",
-                  proc.returncode, duration, stderr_text[:1500] or "<empty>")
+        detail = _failure_detail(result_event, stderr_text)
+        LOG.error("claude exited %d in %.2fs: %s",
+                  proc.returncode, duration, detail[:1500])
         raise web.HTTPBadGateway(
             text=json.dumps({
                 "type": "error",
                 "error": {"type": "upstream_error",
-                          "message": f"claude exit {proc.returncode}: {stderr_text[:300] or '<empty>'}"}
+                          "message": f"claude exit {proc.returncode}: {detail[:500]}"}
             }),
             content_type="application/json",
         )
@@ -676,6 +779,16 @@ async def run_claude_collect(argv: list[str], stdin_bytes: bytes) -> dict:
                                        "message": f"no assistant message produced; stderr={stderr_text[:200] or '<empty>'}"}}),
             content_type="application/json",
         )
+
+    # The CLI emits the `assistant` event before the message's final
+    # message_delta, so its stop_reason is still null. Take the real one from
+    # that delta (or the result event).
+    if final_assistant.get("stop_reason") is None:
+        final_assistant["stop_reason"] = (final_delta.get("stop_reason")
+                                          or (result_event or {}).get("stop_reason")
+                                          or "end_turn")
+        if final_delta.get("stop_sequence") is not None:
+            final_assistant["stop_sequence"] = final_delta["stop_sequence"]
 
     LOG.info("non-stream OK in %.2fs (%d output tokens)",
              duration,
@@ -794,6 +907,7 @@ async def stream_claude_events(argv: list[str], stdin_bytes: bytes,
     proc.stdin.close()
 
     saw_message_stop = False
+    result_event: dict | None = None
     try:
         async for raw in proc.stdout:
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
@@ -804,6 +918,8 @@ async def stream_claude_events(argv: list[str], stdin_bytes: bytes,
             except json.JSONDecodeError:
                 continue
             _ingest_event(event)
+            if event.get("type") == "result":
+                result_event = event
             if event.get("type") != "stream_event":
                 continue
             inner = event.get("event")
@@ -824,9 +940,10 @@ async def stream_claude_events(argv: list[str], stdin_bytes: bytes,
     stderr_text = b"".join(stderr_buf).decode("utf-8", errors="replace").strip()
 
     if not saw_message_stop and proc.returncode != 0:
-        LOG.error("claude stream exited %d in %.2fs stderr=%s",
-                  proc.returncode, duration, stderr_text[:1500] or "<empty>")
-        await on_error(f"claude exit {proc.returncode}: {stderr_text[:300] or '<empty>'}")
+        detail = _failure_detail(result_event, stderr_text)
+        LOG.error("claude stream exited %d in %.2fs: %s",
+                  proc.returncode, duration, detail[:1500])
+        await on_error(f"claude exit {proc.returncode}: {detail[:500]}")
     elif not saw_message_stop:
         LOG.warning("stream completed without message_stop in %.2fs stderr=%s",
                     duration, stderr_text[:500] or "<empty>")
@@ -1119,7 +1236,10 @@ def _model_entry(mid: str) -> dict:
     """One model object that satisfies OpenAI / LM Studio (`object`, `created`,
     `owned_by`) and Anthropic (`type`, `display_name`, `created_at`) clients."""
     return {"id": mid, "object": "model", "created": _MODELS_CREATED, "owned_by": "anthropic",
-            "type": "model", "display_name": mid, "created_at": "2026-01-01T00:00:00Z"}
+            "type": "model", "display_name": mid, "created_at": "2026-01-01T00:00:00Z",
+            # Flat flags as Mistral reports them, nested ones as Anthropic does.
+            "capabilities": {"completion_chat": True, "function_calling": True, "vision": True,
+                             "image_input": {"supported": True}, "pdf_input": {"supported": True}}}
 
 
 async def handle_models(request: web.Request) -> web.Response:
@@ -1141,13 +1261,18 @@ async def handle_model_one(request: web.Request) -> web.Response:
 async def handle_lmstudio_models(request: web.Request) -> web.Response:
     """LM Studio's native REST API (GET /api/v0/models)."""
     def entry(mid: str) -> dict:
-        return {"id": mid, "object": "model", "type": "llm", "publisher": "anthropic",
+        return {"id": mid, "object": "model", "type": "vlm", "publisher": "anthropic",
                 "arch": "claude", "compatibility_type": "api", "quantization": "none",
-                "state": "loaded", "max_context_length": 200000}
+                "state": "loaded", "max_context_length": 200000,
+                "capabilities": ["tool_use"]}
     mid = request.match_info.get("model_id")
     if mid:
         return web.json_response(entry(mid))
     return web.json_response({"object": "list", "data": [entry(m) for m in _MODEL_PINS]})
+
+
+# Rough size of a full-resolution image, for the estimate below.
+TOKENS_PER_ATTACHMENT = 1500
 
 
 async def handle_count_tokens(request: web.Request) -> web.Response:
@@ -1156,9 +1281,11 @@ async def handle_count_tokens(request: web.Request) -> web.Response:
     budgeting clients use it for."""
     body = await _read_json(request) or {}
     text = normalize_system(body.get("system")) + json.dumps(body.get("tools") or [])
-    text += "".join(_flatten_content(m.get("content")) for m in body.get("messages") or []
-                    if isinstance(m, dict))
-    return web.json_response({"input_tokens": max(1, len(text) // 4)})
+    attachments: list[dict] = []
+    text += "".join(_flatten_content(m.get("content"), attachments)
+                    for m in body.get("messages") or [] if isinstance(m, dict))
+    tokens = len(text) // 4 + len(attachments) * TOKENS_PER_ATTACHMENT
+    return web.json_response({"input_tokens": max(1, tokens)})
 
 
 def _append_message(out: list[dict], role: str, blocks: list[dict]) -> None:
@@ -1190,7 +1317,7 @@ def _oai_content_to_blocks(content: Any) -> list[dict]:
             if ptype in ("text", "input_text"):
                 blocks.append({"type": "text", "text": part.get("text", "")})
             elif ptype in ("image_url", "input_image"):
-                blocks.append({"type": "image"})  # rendered as "[image omitted]"
+                blocks.append(_image_block(part.get("image_url")))
             else:
                 blocks.append({"type": "text", "text": json.dumps(part, ensure_ascii=False)})
     return blocks
@@ -1245,7 +1372,7 @@ def oai_messages_to_anthropic(oai_messages: list[dict]) -> tuple[str, list[dict]
         elif role in ("tool", "function"):
             append("user", [{"type": "tool_result",
                              "tool_use_id": m.get("tool_call_id") or m.get("name"),
-                             "content": _flatten_content(_oai_content_to_blocks(content))}])
+                             "content": _oai_content_to_blocks(content)}])
     return "\n\n".join(system_parts), out
 
 
@@ -1454,7 +1581,7 @@ def _responses_content_blocks(content: Any) -> list[dict]:
             elif ptype == "refusal":
                 blocks.append({"type": "text", "text": part.get("refusal", "")})
             elif ptype in ("input_image", "image_url"):
-                blocks.append({"type": "image"})
+                blocks.append(_image_block(part.get("image_url")))
             elif ptype == "input_file":
                 blocks.append({"type": "text",
                                "text": f"[file omitted: {part.get('filename') or 'attachment'}]"})
@@ -1488,7 +1615,7 @@ def responses_input_to_anthropic(inp: Any) -> tuple[str, list[dict]]:
         elif itype == "function_call_output":
             output = item.get("output")
             if isinstance(output, list):
-                output = _flatten_content(_responses_content_blocks(output))
+                output = _responses_content_blocks(output)
             elif not isinstance(output, str):
                 output = json.dumps(output, ensure_ascii=False)
             _append_message(out, "user", [{"type": "tool_result",
@@ -1727,7 +1854,7 @@ async def handle_ollama_show(request: web.Request) -> web.Response:
         "license": "", "modelfile": "", "parameters": "", "template": "{{ .Prompt }}",
         "details": _ollama_model_details(),
         "model_info": {"general.architecture": "claude", "claude.context_length": 200000},
-        "capabilities": ["completion", "tools"],
+        "capabilities": ["completion", "tools", "vision"],
         "modified_at": "2026-01-01T00:00:00Z",
     })
 
@@ -1744,7 +1871,7 @@ def ollama_messages_to_anthropic(msgs: list[dict]) -> tuple[str, list[dict]]:
         role = m.get("role")
         content = m.get("content") or ""
         blocks = _oai_content_to_blocks(content)
-        blocks.extend({"type": "image"} for _ in m.get("images") or [])
+        blocks.extend(_image_block(i) for i in m.get("images") or [])
         if role == "system":
             system_parts.append(_flatten_content(blocks))
         elif role == "user":
@@ -1762,7 +1889,7 @@ def ollama_messages_to_anthropic(msgs: list[dict]) -> tuple[str, list[dict]]:
             tid = m.get("tool_call_id") or (pending_ids.pop(0) if pending_ids else
                                             m.get("tool_name") or "tool")
             _append_message(out, "user", [{"type": "tool_result", "tool_use_id": tid,
-                                           "content": _flatten_content(blocks)}])
+                                           "content": blocks}])
     return "\n\n".join(p for p in system_parts if p), out
 
 
@@ -1849,7 +1976,7 @@ async def handle_ollama_generate(request: web.Request) -> web.StreamResponse:
         return web.json_response({"model": name, "created_at": _ollama_ts(), "response": "",
                                   "done_reason": "load", "done": True})
     blocks: list[dict] = [{"type": "text", "text": prompt}]
-    blocks.extend({"type": "image"} for _ in body.get("images") or [])
+    blocks.extend(_image_block(i) for i in body.get("images") or [])
     return await _ollama_reply(
         request, api="ollama", name=name, stream=body.get("stream", True) is not False,
         system=str(body.get("system") or ""), fmt=body.get("format"),
@@ -2031,7 +2158,8 @@ async def _add_cors_headers(request: web.Request, response: web.StreamResponse) 
 
 def build_app() -> web.Application:
     # Auth runs after the request log so rejected calls show up in /requests.
-    app = web.Application(middlewares=[cors_middleware, request_log_middleware, auth_middleware])
+    app = web.Application(middlewares=[cors_middleware, request_log_middleware, auth_middleware],
+                          client_max_size=MAX_REQUEST_BYTES)
     app.on_response_prepare.append(_add_cors_headers)
     r = app.router
 
